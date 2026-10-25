@@ -42,12 +42,20 @@ async def _serve(service: Service, settings: Settings) -> None:
 
 
 async def run_demo(settings: Settings) -> None:
+    from .gateway.termux import TermuxGateway
+
     db = Database(settings.db_path)
     await db.connect()
-    service = Service(db, FakeGateway(), FakeNotifier(), settings)
-    log.info("ДЕМО: SMS и телеграм подменены консолью, телефон не нужен")
+    # В демо шлюз либо заглушка, либо настоящая очередь Termux — чтобы можно было
+    # проверить протокол агента, не имея телефона под рукой.
+    gateway = TermuxGateway(db, timeout=settings.ack_timeout) if settings.mode == "termux" else FakeGateway()
+    service = Service(db, gateway, FakeNotifier(), settings)
+    log.info("ДЕМО: SMS и телеграм подменены консолью, телефон не нужен (режим %s)", settings.mode)
     log.info("вебхук слушает http://%s:%s/hook/smsgate", settings.host, settings.port)
-    log.info("проверить вручную: python -m tools.simulate '+79161234567' 'привет'")
+    if settings.mode == "termux":
+        log.info("агент: X-Agent-Token=%s, POST /hook/termux, GET /outbox/next", settings.agent_secret)
+    else:
+        log.info("проверить вручную: python -m tools.simulate '+79161234567' 'привет'")
     try:
         await _serve(service, settings)
     finally:
@@ -58,28 +66,51 @@ async def run_real(settings: Settings) -> None:
     from aiogram import Bot
 
     from .bot import build_dispatcher
+    from .gateway.termux import TermuxGateway
 
     db = Database(settings.db_path)
     await db.connect()
 
-    gateway = SmsGateGateway(
-        send_url=settings.send_url,
-        username=settings.gateway_user,
-        password=settings.gateway_password,
-    )
+    if settings.mode == "termux":
+        gateway = TermuxGateway(db, timeout=settings.ack_timeout)
+    else:
+        gateway = SmsGateGateway(
+            send_url=settings.send_url,
+            username=settings.gateway_user,
+            password=settings.gateway_password,
+        )
     bot = Bot(token=settings.bot_token)
     notifier = TelegramNotifier(bot)
     service = Service(db, gateway, notifier, settings)
     dp = build_dispatcher(service, settings)
 
-    log.info("вебхук слушает http://%s:%s/hook/smsgate", settings.host, settings.port)
+    log.info("режим: %s, вебхук слушает http://%s:%s", settings.mode, settings.host, settings.port)
     log.info("операторы: %s", ", ".join(str(x) for x in settings.operators))
+    if settings.allowed_peers:
+        log.info("белый список номеров: %s", ", ".join(settings.allowed_peers))
+    else:
+        log.warning("ALLOWED_PEERS пуст: принимаются SMS с любых номеров")
+
+    sweeper = asyncio.create_task(_sweep_stale_outbox(db))
     try:
         await asyncio.gather(_serve(service, settings), dp.start_polling(bot))
     finally:
+        sweeper.cancel()
         await bot.session.close()
         await gateway.aclose()
         await db.close()
+
+
+async def _sweep_stale_outbox(db: Database) -> None:
+    """Задания, которые телефон взял и пропал, возвращаем в очередь."""
+    while True:
+        await asyncio.sleep(60)
+        try:
+            returned = await db.outbox_return_stale(120)
+            if returned:
+                log.warning("вернул в очередь %s зависших заданий Termux", returned)
+        except Exception as exc:  # noqa: BLE001
+            log.error("ошибка чистки очереди: %s", exc)
 
 
 def main() -> int:
@@ -96,6 +127,7 @@ def main() -> int:
         settings.allow_unsigned = True
         settings.db_path = settings.db_path.replace(".db", "-demo.db") if settings.db_path else "data/demo.db"
         settings.operators = settings.operators or (1,)
+        settings.agent_secret = settings.agent_secret or "demo-secret"
     else:
         settings.validate()
 

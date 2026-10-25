@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -40,6 +42,21 @@ class Service:
 
     # --------------------------------------------------------------- вход
 
+    def peer_allowed(self, phone: str) -> bool:
+        """Строгий белый список: пусто = разрешены все."""
+        return not self.settings.allowed_peers or phone in self.settings.allowed_peers
+
+    async def handle_incoming_sms(
+        self,
+        sender: str | None,
+        text: str | None,
+        message_id: str | None = None,
+    ) -> Result:
+        """Вход для шлюза Termux, который шлёт не вебхук, а свой JSON."""
+        return await self._inbound(
+            {"sender": sender, "message": text, "messageId": message_id}, None
+        )
+
     async def handle_webhook(self, body: dict[str, Any]) -> Result:
         event = str(body.get("event") or "")
         payload = body.get("payload") or {}
@@ -70,6 +87,10 @@ class Service:
         if text is None:
             return Result(False, "не текстовая SMS (data/mms)")
         text = str(text)
+
+        if not self.peer_allowed(phone):
+            log.info("входящее от %s отброшено: номер не в белом списке", phone)
+            return Result(True, f"{phone} не в белом списке ALLOWED_PEERS, пропущено", phone=phone)
 
         if await self.db.is_banned(phone):
             log.info("входящее от %s отброшено: номер в бане", phone)
@@ -130,6 +151,13 @@ class Service:
         if await self.db.is_banned(phone):
             return Result(False, f"{phone} в бане — отправка запрещена", phone=phone)
 
+        if not self.peer_allowed(phone):
+            return Result(
+                False,
+                f"{phone} не в белом списке ALLOWED_PEERS — отправка запрещена",
+                phone=phone,
+            )
+
         if len(text) > self.settings.max_reply_len:
             return Result(
                 False,
@@ -151,7 +179,12 @@ class Service:
             return Result(False, f"❌ не отправлено на {phone}: {exc}", row_id=row_id, phone=phone)
 
         row_id = await self.db.add_outbound(
-            phone, text, author_id, gateway_id=gateway_id, status="pending", parts=_parts(text)
+            phone,
+            text,
+            author_id,
+            gateway_id=gateway_id,
+            status="sent" if getattr(self.gateway, "acks_synchronously", False) else "pending",
+            parts=_parts(text),
         )
         log.info("отправлено на %s (id шлюза %s), источник %s", phone, gateway_id, source_row)
         return Result(True, f"→ {phone}\n{text}", row_id=row_id, phone=phone)
@@ -167,6 +200,27 @@ class Service:
 
     async def map_confirmation(self, chat_id: int, tg_message_id: int, row_id: int) -> None:
         await self.db.map_tg(chat_id, tg_message_id, row_id)
+
+    # ------------------------------------------------------ очередь Termux
+
+    async def outbox_next(self, wait: float = 20.0) -> dict[str, Any] | None:
+        """Долгий опрос: телефон ждёт задание, мы отдаём сразу как появилось."""
+        deadline = time.monotonic() + max(wait, 0.0)
+        while True:
+            job = await self.db.outbox_take()
+            if job is not None:
+                return job
+            if time.monotonic() >= deadline:
+                return None
+            await asyncio.sleep(0.3)
+
+    async def ack_outbox(self, out_id: int, status: str, error: str | None = None) -> None:
+        await self.db.outbox_ack(out_id, status, error)
+        notify = getattr(self.gateway, "notify", None)
+        if notify is not None:
+            await notify(out_id)
+        if status == "failed":
+            await self.db.apply_status(f"termux-{out_id}", "failed")
 
     # ------------------------------------------------------------ статусы
 

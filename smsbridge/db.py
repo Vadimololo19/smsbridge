@@ -46,6 +46,17 @@ CREATE TABLE IF NOT EXISTS state (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS outbox (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    phone      TEXT NOT NULL,
+    text       TEXT NOT NULL,
+    status     TEXT NOT NULL DEFAULT 'pending',
+    error      TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_outbox_status ON outbox(status, id);
 """
 
 
@@ -253,6 +264,59 @@ class Database:
     async def list_bans(self) -> list[str]:
         cur = await self.conn.execute("SELECT phone FROM bans ORDER BY created_at DESC")
         return [str(r["phone"]) for r in await cur.fetchall()]
+
+    # ------------------------------------------------------------- outbox
+
+    async def outbox_add(self, phone: str, text: str) -> int:
+        now = iso(utcnow())
+        cur = await self.conn.execute(
+            "INSERT INTO outbox (phone, text, status, created_at, updated_at) "
+            "VALUES (?, ?, 'pending', ?, ?)",
+            (phone, text, now, now),
+        )
+        await self.conn.commit()
+        return int(cur.lastrowid or 0)
+
+    async def outbox_take(self) -> dict[str, Any] | None:
+        """Забрать старейшее pending и пометить taken — чтобы не отдать дважды."""
+        cur = await self.conn.execute(
+            "SELECT id FROM outbox WHERE status = 'pending' ORDER BY id LIMIT 1"
+        )
+        row = await cur.fetchone()
+        if row is None:
+            return None
+        out_id = int(row["id"])
+        upd = await self.conn.execute(
+            "UPDATE outbox SET status = 'taken', updated_at = ? WHERE id = ? AND status = 'pending'",
+            (iso(utcnow()), out_id),
+        )
+        await self.conn.commit()
+        if upd.rowcount == 0:
+            return None
+        return await self.outbox_get(out_id)
+
+    async def outbox_ack(self, out_id: int, status: str, error: str | None = None) -> None:
+        await self.conn.execute(
+            "UPDATE outbox SET status = ?, error = ?, updated_at = ? WHERE id = ?",
+            (status, error, iso(utcnow()), out_id),
+        )
+        await self.conn.commit()
+
+    async def outbox_get(self, out_id: int) -> dict[str, Any] | None:
+        cur = await self.conn.execute("SELECT * FROM outbox WHERE id = ?", (out_id,))
+        row = await cur.fetchone()
+        return dict(row) if row else None
+
+    async def outbox_return_stale(self, older_than_seconds: int = 120) -> int:
+        """Вернуть в очередь задания, которые телефон взял и не подтвердил."""
+        since = iso(utcnow() - timedelta(seconds=older_than_seconds))
+        cur = await self.conn.execute(
+            "UPDATE outbox SET status = 'pending', updated_at = ? "
+            "WHERE status = 'taken' AND updated_at < ?",
+            (iso(utcnow()), since),
+        )
+        await self.conn.commit()
+        return cur.rowcount or 0
 
     # -------------------------------------------------------------- views
 

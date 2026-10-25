@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 
+from .phone import normalize_phone
+
 
 def _parse_ids(raw: str) -> tuple[int, ...]:
     out: list[int] = []
@@ -27,6 +29,15 @@ def _parse_int(name: str, default: int) -> int:
         return int(raw)
     except ValueError as exc:
         raise SystemExit(f"{name} must be an integer, got {raw!r}") from exc
+
+
+def _parse_peers(raw: str, country_code: int) -> tuple[str, ...]:
+    peers: list[str] = []
+    for part in raw.replace(";", ",").split(","):
+        phone = normalize_phone(part.strip(), country_code)
+        if phone and phone not in peers:
+            peers.append(phone)
+    return tuple(peers)
 
 
 DEFAULT_SEND_URL = "http://127.0.0.1:8080/message"
@@ -55,8 +66,19 @@ class Settings:
     country_code: int = 7
     demo: bool = False
 
+    # Режим работы: smsgate (Android-приложение) или termux (скрипт на телефоне)
+    mode: str = "smsgate"
+    agent_secret: str = ""
+    ack_timeout: float = 15.0
+    outbox_wait: float = 25.0
+
+    # Строгий белый список: если задан, SMS принимаются только от этих номеров
+    # и ответы уходят только на них. Пусто = разрешены любые (не рекомендуется).
+    allowed_peers: tuple[str, ...] = ()
+
     @classmethod
     def from_env(cls) -> "Settings":
+        country_code = _parse_int("DEFAULT_COUNTRY_CODE", 7)
         return cls(
             bot_token=os.getenv("TELEGRAM_BOT_TOKEN", "").strip(),
             operators=_parse_ids(os.getenv("TELEGRAM_OPERATOR_IDS", "")),
@@ -71,18 +93,30 @@ class Settings:
             max_out_per_minute=_parse_int("MAX_OUT_PER_MINUTE", 10),
             max_out_per_day=_parse_int("MAX_OUT_PER_DAY", 300),
             max_reply_len=_parse_int("MAX_REPLY_LEN", 1000),
-            country_code=_parse_int("DEFAULT_COUNTRY_CODE", 7),
+            country_code=country_code,
             demo=_parse_bool(os.getenv("DEMO", "false")),
+            mode=os.getenv("BRIDGE_MODE", "smsgate").strip().lower(),
+            agent_secret=os.getenv("AGENT_SECRET", "").strip(),
+            ack_timeout=float(os.getenv("OUTBOX_ACK_TIMEOUT", "15") or 15),
+            outbox_wait=float(os.getenv("OUTBOX_WAIT", "25") or 25),
+            allowed_peers=_parse_peers(os.getenv("ALLOWED_PEERS", ""), country_code),
         )
 
     def validate(self) -> None:
         problems: list[str] = []
+        if self.mode not in {"smsgate", "termux"}:
+            problems.append(f"BRIDGE_MODE={self.mode!r}: допустимо smsgate или termux")
         if not self.demo:
             if not self.bot_token:
                 problems.append("TELEGRAM_BOT_TOKEN пуст")
             if not self.operators:
                 problems.append("TELEGRAM_OPERATOR_IDS пуст — бот будет молчать и никто не сможет ответить")
-            if not self.signing_key and not self.allow_unsigned:
+            if self.mode == "termux":
+                if not self.agent_secret:
+                    problems.append(
+                        "AGENT_SECRET пуст: скрипт на телефоне не сможет ни прислать SMS, ни забрать ответ"
+                    )
+            elif not self.signing_key and not self.allow_unsigned:
                 problems.append(
                     "SMSGATE_SIGNING_KEY пуст: вебхуки будут отвергаться. "
                     "Задайте ключ (Settings → Webhooks → Signing Key) "

@@ -46,3 +46,29 @@ def test_validate_allows_unsigned_for_debug():
 
 def test_validate_passes_on_complete_config():
     Settings(bot_token="t", operators=(1,), signing_key="k").validate()
+
+
+def test_termux_mode_requires_agent_secret():
+    with pytest.raises(SystemExit) as exc:
+        Settings(bot_token="t", operators=(1,), mode="termux").validate()
+
+    assert "AGENT_SECRET" in str(exc.value)
+
+
+def test_termux_mode_does_not_require_signing_key():
+    Settings(bot_token="t", operators=(1,), mode="termux", agent_secret="s").validate()
+
+
+def test_unknown_mode_is_rejected():
+    with pytest.raises(SystemExit) as exc:
+        Settings(bot_token="t", operators=(1,), mode="странный", signing_key="k").validate()
+
+    assert "BRIDGE_MODE" in str(exc.value)
+
+
+def test_allowed_peers_are_normalized(monkeypatch):
+    monkeypatch.setenv("ALLOWED_PEERS", "89161234567, +7 900 111-22-33")
+
+    settings = Settings.from_env()
+
+    assert settings.allowed_peers == ("+79161234567", "+79001112233")
