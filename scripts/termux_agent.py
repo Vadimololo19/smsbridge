@@ -16,6 +16,14 @@
   • параллельно держит долгий опрос /outbox/next: сервер отдаёт задание
     «отправь SMS», агент шлёт его через termux-sms-send и подтверждает.
 
+Переменные:
+  SMSBRIDGE_SERVER       адрес сервера, например http://192.168.1.10:8081
+  SMSBRIDGE_SECRET       он же AGENT_SECRET на сервере
+  SMSBRIDGE_ALLOWED      локальный белый список номеров через запятую
+  SMSBRIDGE_INBOX_EVERY  период опроса входящих, секунды (по умолчанию 3)
+  SMSBRIDGE_SIM_SLOT     индекс SIM для отправки, с 0 (по умолчанию — карта
+                         по умолчанию; на двухкарточном телефоне лучше указать)
+
 Ограничения, которые надо принять:
   • опрос, а не push: задержка до нескольких секунд, батарея расходуется;
   • без termux-wake-lock и с включённой оптимизацией батареи Android усыпит
@@ -42,6 +50,7 @@ SERVER = os.environ.get("SMSBRIDGE_SERVER", "http://127.0.0.1:8081").rstrip("/")
 SECRET = os.environ.get("SMSBRIDGE_SECRET", "")
 ALLOWED = {s.strip() for s in os.environ.get("SMSBRIDGE_ALLOWED", "").split(",") if s.strip()}
 INBOX_EVERY = float(os.environ.get("SMSBRIDGE_INBOX_EVERY", "3"))
+SIM_SLOT = os.environ.get("SMSBRIDGE_SIM_SLOT", "").strip()
 STATE_PATH = os.path.expanduser("~/.smsbridge_state.json")
 SEEN_LIMIT = 300
 
@@ -179,9 +188,14 @@ async def inbox_loop(state: dict, started_ms: int) -> None:
 
 
 def send_sms(phone: str, text: str) -> tuple[bool, str]:
+    args = ["termux-sms-send", "-n", phone]
+    if SIM_SLOT:
+        # Индекс слота SIM, начиная с 0. Без -s уходит с карты по умолчанию,
+        # а на двухкарточном телефоне это может быть не та, куда пришла SMS.
+        args += ["-s", SIM_SLOT]
     try:
         out = subprocess.run(
-            ["termux-sms-send", "-n", phone],
+            args,
             input=text,
             capture_output=True,
             text=True,
