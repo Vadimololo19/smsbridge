@@ -6,7 +6,7 @@ import os
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-import aiosqlite
+from .async_sqlite import AsyncConnection, Row
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS messages (
@@ -71,13 +71,13 @@ def iso(dt: datetime) -> str:
 class Database:
     def __init__(self, path: str) -> None:
         self.path = path
-        self._conn: aiosqlite.Connection | None = None
+        self._conn: AsyncConnection | None = None
 
     async def connect(self) -> None:
         directory = os.path.dirname(os.path.abspath(self.path))
         os.makedirs(directory, exist_ok=True)
-        self._conn = await aiosqlite.connect(self.path)
-        self._conn.row_factory = aiosqlite.Row
+        self._conn = await AsyncConnection.open(self.path)
+        self._conn.row_factory = Row
         await self._conn.execute("PRAGMA journal_mode=WAL")
         await self._conn.execute("PRAGMA foreign_keys=ON")
         await self._conn.executescript(SCHEMA)
@@ -89,7 +89,7 @@ class Database:
             self._conn = None
 
     @property
-    def conn(self) -> aiosqlite.Connection:
+    def conn(self) -> AsyncConnection:
         if self._conn is None:
             raise RuntimeError("Database.connect() не вызван")
         return self._conn

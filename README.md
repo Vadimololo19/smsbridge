@@ -1,95 +1,80 @@
 # SmsBridge — SMS ↔ Telegram
 
-Человек пишет SMS на твой номер → сообщение падает в телеграм-бот → отвечаешь
+Человек пишет SMS на номер → сообщение падает в телеграм-бот → отвечаешь
 Reply'ом в боте → ответ уходит SMS'ом на номер отправителя.
 
-Работает на своём Android-телефоне с SIM через [sms-gate.app](https://sms-gate.app)
-(открытый исходный код, webhooks на входящие, REST на отправку). Телефон
-подключается в Local-режиме (та же сеть) или Cloud-режиме (через их сервер).
+Принимаются только SMS с номеров из белого списка, ответы — только на них.
+
+## Три режима
+
+| Режим | Что нужно | Когда выбирать |
+|---|---|---|
+| `local` | **только телефон** (Termux + Termux:API) | нет сервера, всё на телефоне. [docs/TERMUX.md](docs/TERMUX.md) |
+| `termux` | телефон + сервер | телефон как датчик, история на сервере. [docs/TERMUX-AGENT.md](docs/TERMUX-AGENT.md) |
+| `smsgate` | телефон с [sms-gate.app](https://sms-gate.app) + сервер | нужна надёжность и отчёты о доставке |
+
+В режиме `local` на телефоне не нужны ни pip-пакеты, ни публичный адрес, ни
+домен: бот ходит в Telegram по исходящему HTTPS, SMS читаются через Termux:API,
+база — SQLite рядом с кодом.
+
+## Быстрый старт
+
+```bash
+python -m smsbridge --setup     # три вопроса: токен бота, твой telegram id, номер
+python -m smsbridge --doctor    # проверка всех звеньев
+python -m smsbridge             # запуск (на телефоне: --local)
+```
+
+Мастер сам определяет среду, выбирает режим, генерирует секрет, пишет `.env`
+с правами `600`, отправляет тестовое сообщение в телеграм и создаёт
+автозапуск, если это Termux.
+
+### Без телефона (проверка логики)
+
+```bash
+uv venv .venv --python 3.11 && . .venv/bin/activate
+uv pip install -r requirements.txt
+
+python -m smsbridge --demo                    # терминал 1
+python -m tools.simulate "+79161234567" "Привет, это тест"
+curl -s -X POST localhost:8081/demo/reply -H 'Content-Type: application/json' \
+     -d '{"text":"ответ оператора"}'
+curl -s localhost:8081/health
+```
+
+В логе видно `[FAKE TG]` (уведомление оператору) и `[FAKE SMS]` (ушедший ответ).
+Маршрут `/demo/reply` существует только в демо.
+
+Тесты: `python -m pytest -q` — 96 штук, без сети, без телефона и без токена.
 
 ## Как устроено
 
 ```
-телефон с SIM ──sms:received──> POST /hook/smsgate ──> Service ──> Telegram Bot API ──> оператор
-                                                                          │
-оператор отвечает Reply'ом ──> aiogram ──> Service.reply ──> Gateway.send ──> телефон ──> SMS
+режим local:   termux-sms-list ──> Service ──> Telegram Bot API ──> оператор
+               termux-sms-send <── Service <── getUpdates (long polling)
+
+режим сервер:  шлюз (sms-gate.app / Termux-агент) ──HTTP──> Service ──> телеграм
 ```
 
 | Файл | Ответственность |
 |---|---|
 | `smsbridge/service.py` | вся логика: приём, дедуп, маршрутизация ответа, лимиты, баны, статусы |
-| `smsbridge/api.py` | HTTP-вебхук + проверка подписи, `/health` |
-| `smsbridge/bot.py` | телеграм-бот оператора, белый список |
-| `smsbridge/gateway/` | отправка SMS: `smsgate_app.py` (боевой), `fake.py` (демо/тесты) |
-| `smsbridge/db.py` | SQLite: сообщения, привязка телеграм-сообщений, баны |
+| `smsbridge/commands.py` | команды оператора, независимо от транспорта |
+| `smsbridge/local.py` | режим «всё на телефоне»: опрос SMS + long polling телеграма |
+| `smsbridge/phone_io.py` | `termux-sms-list` / `termux-sms-send` без HTTP и очередей |
+| `smsbridge/tg.py` | клиент Telegram Bot API на stdlib (без aiohttp) |
+| `smsbridge/api.py` | HTTP-вебхуки + подпись, `/health` |
+| `smsbridge/bot.py` | телеграм-бот на aiogram (серверные режимы) |
+| `smsbridge/gateway/` | отправка SMS: `android.py`, `smsgate_app.py`, `termux.py`, `fake.py` |
+| `smsbridge/db.py` | SQLite: сообщения, привязка телеграм-сообщений, баны, очередь |
+| `smsbridge/async_sqlite.py` | async-обёртка над stdlib sqlite3 (нулю зависимостей) |
 | `smsbridge/signature.py` | HMAC-SHA256 подпись вебхуков |
+| `smsbridge/setup_wizard.py` | мастер настройки |
+| `smsbridge/doctor.py` | проверка конфига, бота, телефона, базы |
 
 Ключевая идея маршрутизации: бот запоминает `(chat_id, tg_message_id) → строка БД`.
-Оператор отвечает Reply'ом на нужное сообщение — телефон получателя берётся из БД,
+Оператор отвечает Reply'ом на нужное сообщение — номер получателя берётся из БД,
 а не угадывается. Если Reply нет, используется активный диалог (`/open`).
-
-## Быстрый старт без телефона
-
-```bash
-uv venv .venv --python 3.11
-. .venv/bin/activate
-uv pip install -r requirements.txt
-
-python -m smsbridge.main --demo        # терминал 1: шлюз и телеграм подменены консолью
-```
-
-```bash
-python -m tools.simulate "+79161234567" "Привет, это тест"      # терминал 2
-curl -s -X POST localhost:8081/demo/reply -H 'Content-Type: application/json' \
-     -d '{"text":"ответ оператора"}'
-curl -s -X POST localhost:8081/hook/smsgate -H 'Content-Type: application/json' \
-     -d '{"event":"sms:delivered","payload":{"messageId":"fake-1","partsCount":1}}'
-curl -s localhost:8081/health
-```
-
-В логе первого терминала видно `[FAKE TG]` (уведомление оператору) и
-`[FAKE SMS]` (ушедший ответ). Маршрут `/demo/reply` существует только в демо.
-
-Тесты: `python -m pytest -q` — 34 штуки, без сети и без телефона.
-
-## Боевая установка
-
-1. **Телефон.** Установить SMS Gateway for Android, дать права на SMS,
-   включить Local- или Cloud-режим, записать логин/пароль из приложения
-   (Home tab), в Settings → Webhooks задать **Signing Key** и запомнить его.
-2. **Конфиг.**
-   ```bash
-   cp .env.example .env
-   $EDITOR .env     # токен бота, свой telegram id, send_url, логин/пароль шлюза, signing key
-   ```
-   Telegram id узнать у `@userinfobot`. Токен — у `@BotFather`.
-3. **HTTPS.** Вебхуку нужен публичный адрес с валидным сертификатом:
-   - быстрый вариант: `cloudflared tunnel --url http://localhost:8081`
-     (даст `https://…trycloudflare.com`, живёт пока живёт процесс);
-   - нормальный вариант: Cloudflare Tunnel с именем, либо nginx + Let's Encrypt.
-4. **Запуск.**
-   ```bash
-   . .venv/bin/activate
-   python -m smsbridge.main
-   ```
-5. **Регистрация вебхуков** (событие на каждый вебхук):
-   ```bash
-   SMSGATE_USERNAME=... SMSGATE_PASSWORD=... HOOK_URL=https://твой-домен/hook/smsgate \
-     ./tools/register_webhooks.sh
-   ```
-   Cloud/Private: `POST https://api.sms-gate.app/3rdparty/v1/webhooks`.
-   Local: `POST http://<ip-телефона>:8080/webhooks` (точный путь смотреть в
-   `http://<ip-телефона>:8080/docs` — у локального сервера он отличается).
-6. **Проверка.** Отправить SMS на номер в телефоне → сообщение должно прийти в
-   бота. Ответить Reply'ом → в логе `smsbridge.service: отправлено на +7…`.
-
-## Эксплуатация
-
-- Демон: `deploy/smsbridge.service` (systemd, пользовательский юнит).
-- Логи: `journalctl --user -u smsbridge -f`.
-- Здоровье: `curl localhost:8081/health` → счётчики входящих/исходящих/неудачных.
-- Очередь вебхуков, если «ничего не приходит»: в приложении Settings → Webhooks →
-  Webhook Queue. Смотреть, дошло ли событие до устройства и что ответил сервер.
 
 ## Что уже учтено
 
@@ -98,120 +83,42 @@ curl -s localhost:8081/health
   ответы на чужие номера запрещены — и на сервере, и (опционально) на телефоне.
 - **HMAC-подпись вебхука** + окно ±5 минут по `X-Timestamp`: подделать входящее
   или переиграть перехваченный запрос нельзя. Сырое тело, до разбора JSON.
-- **Дедупликация** по `messageId` шлюза: повторная доставка вебхука не создаёт
-  второе сообщение и второй ответ.
+- **Дедупликация** по `messageId`: повторная доставка вебхука или повторное
+  чтение inbox не создаёт второе сообщение и второй ответ.
 - **Нормализация номера** в E.164: `8916…`, `+7 916…` и `916…` — один диалог.
 - **Лимиты исходящих** в минуту и в сутки + стоп-лист номеров с двусторонним
-  действием (входящие от забаненного не приходят, ответы ему не уходят).
-- **Статусы доставки**: `sms:delivered` приходит на каждую часть сообщения,
-  поэтому «доставлено» ставится только когда подтверждены все части; текст
-  квитанции в телеграме правится на ✅ / ❌.
-- **Оценка сегментов**: UCS-2 70 символов, GSM-7 160 — чтобы `partsCount` в
-  отчётах сходился с реальностью.
-- **Склейка multipart** для входящих не нужна: sms-gate.app шлёт `sms:received`
-  один раз после сборки всех частей. Для GSM-модема (gammu) её пришлось бы
-  писать руками — это причина держать шлюз за интерфейсом.
+  действием.
+- **Статусы доставки** (режим `smsgate`): `sms:delivered` приходит на каждую
+  часть сообщения, «доставлено» ставится только когда подтверждены все части;
+  текст квитанции в телеграме правится на ✅ / ❌.
+- **Оценка сегментов**: UCS-2 70 символов, GSM-7 160.
+- **Ноль pip-зависимостей в режиме `local`** — проверяется тестом, который
+  импортирует код с выключенными site-packages.
 
-## Вариант B: Termux вместо sms-gate.app
+## Эксплуатация (серверные режимы)
 
-**Полная пошаговая инструкция со всеми командами, разрешениями, автозапуском
-и таблицей диагностики — [docs/TERMUX.md](docs/TERMUX.md).** Ниже — короткая
-версия, чтобы понять объём.
+- Демон: `deploy/smsbridge.service` (systemd, пользовательский юнит).
+- Логи: `journalctl --user -u smsbridge -f`.
+- Здоровье: `curl localhost:8081/health`.
+- Очередь вебхуков sms-gate.app, если «ничего не приходит»: Settings → Webhooks →
+  Webhook Queue.
 
-`BRIDGE_MODE=termux` — то же самое, но SMS читает и отправляет python-скрипт
-`scripts/termux_agent.py` в Termux. Отдельного приложения-шлюза нет.
-
-Что нужно на телефоне:
-
-1. **Termux с F-Droid** (сборка из Google Play устарела и ломает `termux-api`).
-2. `pkg install python termux-api`
-3. **Приложение Termux:API с F-Droid** — разрешения SMS выдаются именно ему,
-   а не Termux. Без него команд `termux-sms-list` / `termux-sms-send` в системе
-   просто не существует.
-4. Termux:API → разрешения: SMS (чтение и отправка), Телефон.
-5. `termux-wake-lock`, в настройках батареи снять оптимизацию для Termux,
-   иначе Android усыпит процесс и ответы будут уходить с задержкой в минуты.
-
-Сервер: `BRIDGE_MODE=termux`, `AGENT_SECRET=<длинная строка>`, обычный запуск.
-Телефон:
+## Сборка архива для телефона
 
 ```bash
-export SMSBRIDGE_SERVER=http://192.168.1.10:8081      # адрес сервера в твоей сети
-export SMSBRIDGE_SECRET='тот же AGENT_SECRET'
-export SMSBRIDGE_ALLOWED='+79161234567'               # локальный фильтр, необязателен
-termux-wake-lock
-python termux_agent.py
+./tools/phone_bundle.sh                        # smsbridge-phone.tar.gz, ~40 КБ
+python3 -m http.server 8000 --bind 0.0.0.0     # отдать телефону по Wi-Fi
 ```
 
-Протокол (телефон за NAT, поэтому тянет сервер сам):
-
-| Кто | Запрос | Зачем |
-|---|---|---|
-| телефон → сервер | `POST /hook/termux` + HMAC | входящая SMS |
-| телефон → сервер | `GET /outbox/next?wait=20` + `X-Agent-Token` | долгий опрос: «есть что отправить?» |
-| телефон → сервер | `POST /outbox/{id}/ack` | результат `termux-sms-send` |
-
-`TermuxGateway.send()` не возвращается, пока телефон не подтвердит результат:
-оператор сразу видит «отправлено» или «не отправлено», а не «может быть».
-
-Проверка протокола без телефона (занимает минуту):
-
-```bash
-BRIDGE_MODE=termux AGENT_SECRET=demo-secret OUTBOX_ACK_TIMEOUT=20 \
-  python -m smsbridge.main --demo                       # терминал 1
-python -m tools.fake_phone --secret demo-secret         # терминал 2: изображает телефон
-python -m tools.fake_phone --secret demo-secret --incoming "+79161234567" "привет"
-curl -s -X POST localhost:8081/demo/reply -H 'Content-Type: application/json' \
-     -d '{"text":"ответ"}'
-```
-
-Честные ограничения этого варианта:
-
-- **Опрос, а не push.** Входящая доезжает за `SMSBRIDGE_INBOX_EVERY` (по умолчанию 3 с)
-  плюс время выполнения `termux-sms-list`; расход батареи выше.
-- **Нет отчётов о доставке.** `termux-sms-send` шлёт через `SmsManager` и возвращает
-  только код выхода, поэтому статус остаётся «отправлено», «доставлено» не появится.
-- **Только inbox.** `termux-sms-list -t inbox` не видит отложенные и архивные SMS.
-- **MMS не поддерживается** ни в одну, ни в другую сторону.
-- **Вендорные убийцы фона.** Xiaomi/Huawei/Samsung/Oppo выгружают Termux
-  агрессивнее, чем обычные приложения: нужен автозапуск и «без ограничений».
-- Если телефон офлайн дольше `OUTBOX_ACK_TIMEOUT` — оператор получит «не ушло»,
-  задание останется `failed` в таблице `outbox`. Незабранные задания (`taken`)
-  сервер возвращает в очередь через 2 минуты.
-
-По надёжности sms-gate.app строго лучше: у него foreground-сервис, ContentObserver
-вместо опроса и реальные DLR. Termux-вариант смысл имеет, если не хочется ставить
-стороннее приложение-шлюз и ты готов мириться с задержкой.
-
-## Фильтр номеров: только «свой» и только на «свой»
-
-Два независимых уровня, оба включаются одним списком в E.164:
-
-```ini
-ALLOWED_PEERS=+79161234567        # можно несколько через запятую
-```
-
-- **Сервер (обязательный).** Входящая с номера не из списка отбрасывается: в
-  телеграм не уходит, в БД не пишется. Ответ на номер не из списка запрещён даже
-  если оператор вручную переключился на этот диалог через `/open`. Реализация —
-  `Service.peer_allowed`, проверяется в `_inbound` и в `reply`.
-- **Телефон (необязательный).** `SMSBRIDGE_ALLOWED` в агенте Termux: чужие SMS
-  вообще не покидают устройство, фильтр срабатывает до отправки на сервер.
-- **Адресат ответа всегда берётся из БД** — из той строки, на которую оператор
-  сделал Reply. Номер, набранный в тексте сообщения, адресатом не считается.
-- Пустой список = разрешено всё. Такой режим годится только для отладки:
-  сервер при старте пишет предупреждение.
-
-Проверено тестами `tests/test_peers.py` и `tests/test_termux.py`: SMS с чужого
-номера не доходит до телеграма, ответ на чужой номер отбивается, `/open` на
-чужой номер не открывает лазейку.
+В архив попадает только то, что нужно режиму `local`: пакет `smsbridge/`,
+документация. Тесты, серверные зависимости и venv не нужны.
 
 ## Замена шлюза
 
 Добавить класс с `async def send(phone, text) -> str | None` и
 `async def aclose()` в `smsbridge/gateway/`, подставить его в `main.py`.
 Всё остальное не меняется. Для gammu-smsd понадобится ещё приём входящих
-(хук `runonreceive` → HTTP POST в тот же `/hook/smsgate`) и склейка multipart.
+(хук `runonreceive` → HTTP POST в `/hook/smsgate`) и склейка multipart.
 
 ## Юридическая оговорка
 

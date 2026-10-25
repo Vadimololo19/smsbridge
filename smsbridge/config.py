@@ -4,8 +4,29 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from pathlib import Path
 
 from .phone import normalize_phone
+
+
+def load_env_file(path: str | Path) -> bool:
+    """Свой загрузчик .env: на телефоне не хочется ставить python-dotenv.
+
+    Уже выставленные переменные окружения имеют приоритет над файлом.
+    """
+    env_path = Path(path)
+    if not env_path.exists():
+        return False
+    for raw in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key:
+            os.environ.setdefault(key, value)
+    return True
 
 
 def _parse_ids(raw: str) -> tuple[int, ...]:
@@ -66,11 +87,16 @@ class Settings:
     country_code: int = 7
     demo: bool = False
 
-    # Режим работы: smsgate (Android-приложение) или termux (скрипт на телефоне)
+    # Режим работы: smsgate (Android-приложение), termux (агент + сервер)
+    # или local (всё в одном процессе на самом телефоне)
     mode: str = "smsgate"
     agent_secret: str = ""
     ack_timeout: float = 15.0
     outbox_wait: float = 25.0
+
+    # Только для режима local
+    sim_slot: str = ""
+    inbox_every: float = 3.0
 
     # Строгий белый список: если задан, SMS принимаются только от этих номеров
     # и ответы уходят только на них. Пусто = разрешены любые (не рекомендуется).
@@ -99,13 +125,15 @@ class Settings:
             agent_secret=os.getenv("AGENT_SECRET", "").strip(),
             ack_timeout=float(os.getenv("OUTBOX_ACK_TIMEOUT", "15") or 15),
             outbox_wait=float(os.getenv("OUTBOX_WAIT", "25") or 25),
+            sim_slot=os.getenv("SMSBRIDGE_SIM_SLOT", "").strip(),
+            inbox_every=float(os.getenv("SMSBRIDGE_INBOX_EVERY", "3") or 3),
             allowed_peers=_parse_peers(os.getenv("ALLOWED_PEERS", ""), country_code),
         )
 
     def validate(self) -> None:
         problems: list[str] = []
-        if self.mode not in {"smsgate", "termux"}:
-            problems.append(f"BRIDGE_MODE={self.mode!r}: допустимо smsgate или termux")
+        if self.mode not in {"smsgate", "termux", "local"}:
+            problems.append(f"BRIDGE_MODE={self.mode!r}: допустимо smsgate, termux или local")
         if not self.demo:
             if not self.bot_token:
                 problems.append("TELEGRAM_BOT_TOKEN пуст")
@@ -116,7 +144,7 @@ class Settings:
                     problems.append(
                         "AGENT_SECRET пуст: скрипт на телефоне не сможет ни прислать SMS, ни забрать ответ"
                     )
-            elif not self.signing_key and not self.allow_unsigned:
+            elif self.mode == "smsgate" and not self.signing_key and not self.allow_unsigned:
                 problems.append(
                     "SMSGATE_SIGNING_KEY пуст: вебхуки будут отвергаться. "
                     "Задайте ключ (Settings → Webhooks → Signing Key) "

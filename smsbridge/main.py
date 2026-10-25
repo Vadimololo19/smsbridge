@@ -1,7 +1,10 @@
-"""Точка входа: FastAPI-вебхук и телеграм-бот в одном процессе.
+"""Точка входа.
 
-    python -m smsbridge.main            # боевой режим, нужен .env
-    python -m smsbridge.main --demo     # без телефона и телеграма: шлюз и бот в консоль
+    python -m smsbridge --setup      мастер настройки (3 вопроса, остальное само)
+    python -m smsbridge --doctor     проверка всех звеньев
+    python -m smsbridge --local      всё на телефоне: бот + SMS в одном процессе
+    python -m smsbridge              сервер: sms-gate.app или Termux-агент
+    python -m smsbridge --demo       без телефона и телеграма, в консоль
 """
 
 from __future__ import annotations
@@ -10,19 +13,17 @@ import argparse
 import asyncio
 import logging
 import sys
+from pathlib import Path
 
-import uvicorn
-from dotenv import load_dotenv
-
-from .api import create_app
-from .config import Settings
+from .config import Settings, load_env_file
 from .db import Database
 from .gateway.fake import FakeGateway
-from .gateway.smsgate_app import SmsGateGateway
-from .notifier import FakeNotifier, TelegramNotifier
+from .notifier import FakeNotifier
 from .service import Service
 
 log = logging.getLogger("smsbridge")
+
+PROJECT_DIR = Path(__file__).resolve().parent.parent
 
 
 def _setup_logging() -> None:
@@ -34,6 +35,11 @@ def _setup_logging() -> None:
 
 
 async def _serve(service: Service, settings: Settings) -> None:
+    """HTTP-часть: нужна только серверным режимам, на телефоне не ставится."""
+    import uvicorn
+
+    from .api import create_app
+
     app = create_app(service, settings)
     server = uvicorn.Server(
         uvicorn.Config(app, host=settings.host, port=settings.port, log_level="info")
@@ -48,9 +54,13 @@ async def run_demo(settings: Settings) -> None:
     await db.connect()
     # В демо шлюз либо заглушка, либо настоящая очередь Termux — чтобы можно было
     # проверить протокол агента, не имея телефона под рукой.
-    gateway = TermuxGateway(db, timeout=settings.ack_timeout) if settings.mode == "termux" else FakeGateway()
+    gateway = (
+        TermuxGateway(db, timeout=settings.ack_timeout)
+        if settings.mode == "termux"
+        else FakeGateway()
+    )
     service = Service(db, gateway, FakeNotifier(), settings)
-    log.info("ДЕМО: SMS и телеграм подменены консолью, телефон не нужен (режим %s)", settings.mode)
+    log.info("ДЕМО: SMS и телеграм подменены консолью (режим %s)", settings.mode)
     log.info("вебхук слушает http://%s:%s/hook/smsgate", settings.host, settings.port)
     if settings.mode == "termux":
         log.info("агент: X-Agent-Token=%s, POST /hook/termux, GET /outbox/next", settings.agent_secret)
@@ -66,22 +76,26 @@ async def run_real(settings: Settings) -> None:
     from aiogram import Bot
 
     from .bot import build_dispatcher
-    from .gateway.termux import TermuxGateway
+    from .notifier import TelegramNotifier
 
     db = Database(settings.db_path)
     await db.connect()
 
     if settings.mode == "termux":
+        from .gateway.termux import TermuxGateway
+
         gateway = TermuxGateway(db, timeout=settings.ack_timeout)
     else:
+        from .gateway.smsgate_app import SmsGateGateway
+
         gateway = SmsGateGateway(
             send_url=settings.send_url,
             username=settings.gateway_user,
             password=settings.gateway_password,
         )
+
     bot = Bot(token=settings.bot_token)
-    notifier = TelegramNotifier(bot)
-    service = Service(db, gateway, notifier, settings)
+    service = Service(db, gateway, TelegramNotifier(bot), settings)
     dp = build_dispatcher(service, settings)
 
     log.info("режим: %s, вебхук слушает http://%s:%s", settings.mode, settings.host, settings.port)
@@ -91,11 +105,12 @@ async def run_real(settings: Settings) -> None:
     else:
         log.warning("ALLOWED_PEERS пуст: принимаются SMS с любых номеров")
 
-    sweeper = asyncio.create_task(_sweep_stale_outbox(db))
+    sweeper = asyncio.create_task(_sweep_stale_outbox(db)) if settings.mode == "termux" else None
     try:
         await asyncio.gather(_serve(service, settings), dp.start_polling(bot))
     finally:
-        sweeper.cancel()
+        if sweeper is not None:
+            sweeper.cancel()
         await bot.session.close()
         await gateway.aclose()
         await db.close()
@@ -115,24 +130,54 @@ async def _sweep_stale_outbox(db: Database) -> None:
 
 def main() -> int:
     _setup_logging()
-    load_dotenv()
+    load_env_file(PROJECT_DIR / ".env")
 
     parser = argparse.ArgumentParser(description="SMS <-> Telegram мост")
+    parser.add_argument("--setup", action="store_true", help="мастер настройки")
+    parser.add_argument("--doctor", action="store_true", help="проверка всех звеньев")
     parser.add_argument("--demo", action="store_true", help="без телефона и телеграма")
+    parser.add_argument(
+        "--local",
+        action="store_true",
+        help="всё на телефоне: бот + чтение и отправка SMS в одном процессе",
+    )
     args = parser.parse_args()
 
+    if args.setup:
+        from .setup_wizard import run_setup
+
+        return asyncio.run(run_setup())
+    if args.doctor:
+        from .doctor import run_doctor
+
+        return asyncio.run(run_doctor())
+
     settings = Settings.from_env()
+    if args.local:
+        settings.mode = "local"
     if args.demo:
         settings.demo = True
         settings.allow_unsigned = True
-        settings.db_path = settings.db_path.replace(".db", "-demo.db") if settings.db_path else "data/demo.db"
+        settings.db_path = (
+            settings.db_path.replace(".db", "-demo.db") if settings.db_path else "data/demo.db"
+        )
         settings.operators = settings.operators or (1,)
         settings.agent_secret = settings.agent_secret or "demo-secret"
+    elif not settings.bot_token and not (PROJECT_DIR / ".env").exists():
+        print("Конфига нет. Запусти мастер:  python -m smsbridge --setup")
+        return 1
     else:
         settings.validate()
 
+    if settings.mode == "local" and not args.demo:
+        from .local import run_local
+
+        runner = run_local(settings)
+    else:
+        runner = run_demo(settings) if args.demo else run_real(settings)
+
     try:
-        asyncio.run(run_demo(settings) if args.demo else run_real(settings))
+        asyncio.run(runner)
     except KeyboardInterrupt:
         log.info("остановлено")
     return 0
