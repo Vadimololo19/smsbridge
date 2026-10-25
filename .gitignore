@@ -7,3 +7,5 @@ data/
 *.db-shm
 .env
 .pytest_cache/
+smsbridge-phone.tar.gz
+*.tar.gz
