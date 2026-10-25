@@ -1,0 +1,18 @@
+[Unit]
+Description=SmsBridge: SMS to Telegram relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/Documents/SmsBridge
+EnvironmentFile=%h/Documents/SmsBridge/.env
+ExecStart=%h/Documents/SmsBridge/.venv/bin/python -m smsbridge.main
+Restart=always
+RestartSec=5
+# Логи в journalctl --user -u smsbridge -f
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target
