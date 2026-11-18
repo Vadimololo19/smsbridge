@@ -15,6 +15,7 @@ from smsbridge.gateway.base import GatewayError
 from smsbridge.local import inbox_loop, polling_loop
 from smsbridge.notifier import FakeNotifier
 from smsbridge.service import Service
+from smsbridge.testing import inbound
 
 
 @pytest.fixture
@@ -62,6 +63,28 @@ async def test_inbox_loop_forwards_new_sms_once(local_env, monkeypatch):
         "📩 +79161234567\nЕсть свободные номера?"
     ]
     assert (await service.db.stats())["inbound"] == 1
+
+
+async def test_inbox_loop_delivers_sms_missed_during_outage(local_env, monkeypatch):
+    """После перезапуска читаем SMS, пришедшие за время простоя.
+
+    Раньше первый проход отбрасывал всё старше двух минут — и сообщения,
+    пришедшие пока процесс падал, терялись безвозвратно.
+    """
+    service, settings = local_env
+    await service.handle_webhook(inbound())  # история уже есть
+    missed = sms_item(body="пришло пока лежал", date=int(time.time() * 1000) - 900_000)
+
+    async def fake_list(limit: int = 25, kind: str = "inbox") -> list[dict]:
+        return [missed]
+
+    monkeypatch.setattr("smsbridge.local.list_sms", fake_list)
+
+    task = asyncio.create_task(inbox_loop(service, settings, every=0.01))
+    await asyncio.sleep(0.2)
+    task.cancel()
+
+    assert any("пришло пока лежал" in text for _, text in service.notifier.sent)
 
 
 async def test_inbox_loop_skips_old_backlog_on_start(local_env, monkeypatch):

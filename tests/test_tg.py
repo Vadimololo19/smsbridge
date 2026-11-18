@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import http.client
 import json
+import ssl
 import urllib.error
 
 import pytest
@@ -98,3 +100,30 @@ async def test_edit_swallows_errors(monkeypatch):
 
     # правка статуса не должна ронять обработку
     await TgClient(TOKEN).edit(111, 5, "текст")
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ssl.SSLError(1, "[SSL: RECORD_LAYER_FAILURE] record layer failure"),
+        ssl.SSLError(1, "[SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred"),
+        http.client.RemoteDisconnected("Remote end closed connection without response"),
+        ConnectionResetError(104, "Connection reset by peer"),
+        TimeoutError("timed out"),
+    ],
+)
+async def test_transient_network_errors_become_telegram_error(monkeypatch, error):
+    """Обрыв TLS на чтении ответа не должен убивать процесс.
+
+    На проде это выглядело так: ssl.SSLError вылетал из getresponse() мимо
+    URLError, polling_loop его не ловил, процесс падал с трейсбеком и
+    перезапускался только через boot-скрипт, теряя входящие SMS.
+    """
+
+    def fake_urlopen(request, timeout=None):  # noqa: ANN001
+        raise error
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+
+    with pytest.raises(TelegramError):
+        await TgClient(TOKEN).updates()

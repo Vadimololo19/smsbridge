@@ -43,6 +43,10 @@ async def inbox_loop(
     seen: dict[str, None] = {}
     first_pass = True
     started_ms = int(time.time() * 1000) - FIRST_PASS_BACKLOG_MS
+    # Чистая база (первый запуск) — не вываливаем в телеграм всю историю inbox.
+    # Если история уже есть, после падения и перезапуска нужно дочитать SMS,
+    # пришедшие за время простоя, иначе они теряются навсегда.
+    cold_start = (await service.db.stats())["inbound"] == 0
 
     while True:
         try:
@@ -63,8 +67,8 @@ async def inbox_loop(
                 continue
             seen[key] = None
 
-            # Первый проход: не вываливаем в телеграм всю историю переписки
-            if first_pass and date < started_ms:
+            # Первый проход на чистой базе: не вываливаем историю переписки
+            if first_pass and cold_start and date < started_ms:
                 continue
 
             result = await service.handle_incoming_sms(sender, body, key)

@@ -47,7 +47,10 @@ class TgClient:
         except urllib.error.HTTPError as exc:
             body = exc.read().decode(errors="replace")
             raise TelegramError(f"{method}: HTTP {exc.code} {body[:300]}") from None
-        except (urllib.error.URLError, TimeoutError) as exc:
+        except (urllib.error.URLError, OSError) as exc:
+            # OSError покрывает ssl.SSLError, ConnectionResetError и
+            # http.client.RemoteDisconnected: они приходят из getresponse()
+            # мимо URLError и раньше роняли весь процесс вместо повтора.
             raise TelegramError(f"{method}: сеть недоступна ({exc})") from None
         except ValueError:
             raise TelegramError(f"{method}: ответ не JSON") from None
