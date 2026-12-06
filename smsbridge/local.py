@@ -39,7 +39,8 @@ async def inbox_loop(
     кругу) и уникальный индекс в БД по messageId (переживает перезапуск).
     """
     interval = settings.inbox_every if every is None else every
-    pause = interval if retry_delay is None else retry_delay
+    # Если Termux:API молчит, долбить его каждые 3 секунды бессмысленно
+    pause = 10.0 if retry_delay is None else retry_delay
     seen: dict[str, None] = {}
     first_pass = True
     started_ms = int(time.time() * 1000) - FIRST_PASS_BACKLOG_MS

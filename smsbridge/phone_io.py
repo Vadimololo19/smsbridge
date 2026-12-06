@@ -13,12 +13,21 @@ import logging
 
 log = logging.getLogger(__name__)
 
+# Termux:API отвечает за секунды. Минута ожидания означает, что приложение
+# усыплено или убито, и ждать дальше бессмысленно — только блокировать цикл.
+LIST_TIMEOUT = 20.0
+SEND_TIMEOUT = 45.0
+_API_HINT = (
+    "приложение Termux:API не ответило: открой его на телефоне, проверь разрешения "
+    "SMS и Телефон, сними ограничения батареи (Настройки → Приложения → Termux:API)"
+)
+
 
 class PhoneIOError(RuntimeError):
     """Команда termux-api не сработала."""
 
 
-async def _run(args: list[str], stdin_text: str | None = None, timeout: float = 120.0) -> tuple[int, str, str]:
+async def _run(args: list[str], stdin_text: str | None = None, timeout: float = SEND_TIMEOUT) -> tuple[int, str, str]:
     try:
         proc = await asyncio.create_subprocess_exec(
             *args,
@@ -39,13 +48,15 @@ async def _run(args: list[str], stdin_text: str | None = None, timeout: float = 
         )
     except asyncio.TimeoutError:
         proc.kill()
-        raise PhoneIOError(f"{args[0]}: таймаут {timeout:g} с") from None
+        raise PhoneIOError(
+            f"{args[0]}: не ответил за {timeout:g} с — {_API_HINT}"
+        ) from None
 
     return proc.returncode or 0, out.decode(errors="replace"), err.decode(errors="replace")
 
 
 async def list_sms(limit: int = 25, kind: str = "inbox") -> list[dict]:
-    code, out, err = await _run(["termux-sms-list", "-l", str(limit), "-t", kind], timeout=60)
+    code, out, err = await _run(["termux-sms-list", "-l", str(limit), "-t", kind], timeout=LIST_TIMEOUT)
     if code != 0:
         raise PhoneIOError(f"termux-sms-list: код {code} {err.strip()[:200]}")
     try:
@@ -63,7 +74,7 @@ async def send_sms(phone: str, text: str, sim_slot: str = "") -> None:
         # Индекс слота SIM с нуля. Без него уходит с карты по умолчанию,
         # а на двухкарточном телефоне это может быть не та.
         args += ["-s", sim_slot]
-    code, out, err = await _run(args, stdin_text=text, timeout=120)
+    code, out, err = await _run(args, stdin_text=text, timeout=SEND_TIMEOUT)
     if code != 0:
         reason = (err or out or f"код {code}").strip()[:300]
         raise PhoneIOError(f"termux-sms-send: {reason}")

@@ -209,6 +209,42 @@ async def test_missing_termux_api_is_explained(monkeypatch):
     assert "termux-api" in str(exc.value)
 
 
+async def test_hung_termux_api_gives_actionable_message(monkeypatch):
+    """Таймаут Termux:API — это усыплённое приложение, а не сеть.
+
+    Сообщение должно сразу говорить, что открыть и где снять ограничения,
+    иначе в проде видно только «timeout» без подсказки.
+    """
+
+    class HangingProc:
+        returncode = None
+
+        async def communicate(self, data=None):  # noqa: ANN001
+            await asyncio.sleep(3600)
+
+        def kill(self) -> None:
+            return None
+
+    async def hang(*args, **kwargs):
+        return HangingProc()
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", hang)
+    monkeypatch.setattr(phone_io, "LIST_TIMEOUT", 0.05)
+
+    with pytest.raises(phone_io.PhoneIOError) as exc:
+        await phone_io.list_sms(1)
+
+    message = str(exc.value)
+    assert "Termux:API" in message
+    assert "батаре" in message
+
+
+def test_timeouts_are_short_enough_for_production():
+    """Минута ожидания блокировала и опрос inbox, и ответ оператора."""
+    assert phone_io.LIST_TIMEOUT <= 20
+    assert phone_io.SEND_TIMEOUT <= 45
+
+
 def test_extract_sms_accepts_both_address_keys():
     assert phone_io.extract_sms({"address": "+79161234567", "body": "a", "date": 5}) == (
         "+79161234567",
