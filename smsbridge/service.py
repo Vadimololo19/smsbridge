@@ -186,7 +186,13 @@ class Service:
             status="sent" if getattr(self.gateway, "acks_synchronously", False) else "pending",
             parts=_parts(text),
         )
-        log.info("отправлено на %s (id шлюза %s), источник %s", phone, gateway_id, source_row)
+        origin = f"строка #{source_row}" if source_row else "активный диалог (без Reply)"
+        if gateway_id:
+            log.info("отправлено на %s, id в шлюзе %s, источник: %s", phone, gateway_id, origin)
+        else:
+            # TermuxDirectGateway id не возвращает: termux-sms-send его не даёт,
+            # и это нормально — отчётов о доставке в этом режиме всё равно нет.
+            log.info("отправлено на %s, записано строкой #%s, источник: %s", phone, row_id, origin)
         return Result(True, f"→ {phone}\n{text}", row_id=row_id, phone=phone)
 
     async def _rate_limit(self) -> str | None:
